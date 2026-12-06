@@ -22,6 +22,7 @@ struct MainView: View {
             readingsContent
             .safeAreaInset(edge: .bottom) {
                 scanButton
+                    .readableContentWidth()
                     .padding()
                     .background(.background)
             }
@@ -198,6 +199,7 @@ struct MainView: View {
                 }
                 .padding()
                 .frame(maxWidth: .infinity, minHeight: 360)
+                .readableContentWidth()
             }
             .padding(.vertical)
         } else {
@@ -231,6 +233,7 @@ struct MainView: View {
                 }
             }
             .listStyle(.plain)
+            .readableContentWidth()
         }
     }
 

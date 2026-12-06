@@ -9,6 +9,8 @@ struct ReviewView: View {
     @StateObject private var viewModel: ReviewViewModel
     @FocusState private var focusedField: ReviewViewModel.EntryField?
     @Environment(\.dismiss) var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var containerSize: CGSize = .zero
 
     let image: UIImage
     let onSave: (Int, Int, Int?, Date) async throws -> Void
@@ -35,86 +37,24 @@ struct ReviewView: View {
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(spacing: 24) {
-                        // Image preview
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: .infinity)
-                            .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                            .cornerRadius(8)
-
-                        // Editable fields
-                        VStack(spacing: 16) {
-                            entryCard(
-                                title: String(localized: "Systolic (SYS)", bundle: .main),
-                                value: $viewModel.systolic,
-                                unit: String(localized: "mmHg", bundle: .main),
-                                field: .systolic,
-                                helperText: viewModel.showSystolicWarning
-                                    ? String(localized: "Value outside normal range (90–180)", bundle: .main)
-                                    : nil
-                            )
-                            .id(ReviewViewModel.EntryField.systolic)
-
-                            entryCard(
-                                title: String(localized: "Diastolic (DIA)", bundle: .main),
-                                value: $viewModel.diastolic,
-                                unit: String(localized: "mmHg", bundle: .main),
-                                field: .diastolic,
-                                helperText: viewModel.showDiastolicWarning
-                                    ? String(localized: "Value outside normal range (50–120)", bundle: .main)
-                                    : nil
-                            )
-                            .id(ReviewViewModel.EntryField.diastolic)
-
-                            entryCard(
-                                title: String(localized: "Pulse (PUL)", bundle: .main),
-                                value: $viewModel.pulse,
-                                unit: String(localized: "bpm", bundle: .main),
-                                field: .pulse,
-                                accessoryText: String(localized: "Optional", bundle: .main)
-                            )
-                            .id(ReviewViewModel.EntryField.pulse)
-                        }
-                        .padding(.horizontal)
-
-                        // Date/time display
-                        HStack {
-                            Image(systemName: "calendar")
-                                .foregroundColor(.gray)
-                            Text(viewModel.formattedDate)
-                                .foregroundColor(.gray)
-                            Spacer()
-                        }
-                        .padding(.horizontal)
-                        .font(.callout)
-
-                        Spacer()
-
-                        // Save button
-                        VStack(spacing: 12) {
-                            Button(action: save) {
-                                HStack {
-                                    Spacer()
-                                    Text(shareAfterSavingReading ? "Save and Share" : "Save to Health", bundle: .main)
-                                        .fontWeight(.semibold)
-                                    Spacer()
-                                }
-                                .foregroundColor(.white)
-                                .padding(16)
-                                .background(viewModel.isValid && !viewModel.isSaving ? Color.blue : Color.gray)
-                                .cornerRadius(8)
-                            }
-                            .disabled(!viewModel.isValid || viewModel.isSaving)
-                        }
-                        .padding(.horizontal)
+                    contentLayout {
+                        imagePreview
+                        formContent
                     }
+                    .frame(maxWidth: contentMaxWidth)
+                    .frame(maxWidth: .infinity)
                     .padding()
                     .contentShape(Rectangle())
                     .onTapGesture {
                         focusedField = nil
                     }
+                }
+                .background {
+                    // Measure the screen while ignoring the keyboard, so showing it
+                    // never flips unfolded portrait into the side-by-side layout.
+                    Color.clear
+                        .onGeometryChange(for: CGSize.self) { $0.size } action: { containerSize = $0 }
+                        .ignoresSafeArea(.keyboard)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: focusedField) { _, newField in
@@ -171,6 +111,120 @@ struct ReviewView: View {
             } message: {
                 Text("Choose whether to save this reading before leaving.", bundle: .main)
             }
+        }
+    }
+
+    private var isRegularWidth: Bool {
+        horizontalSizeClass == .regular
+    }
+
+    /// Side by side only when the wide display is also in landscape.
+    /// Unfolded portrait (regular width, taller than wide) stays single column.
+    private var isSideBySide: Bool {
+        isRegularWidth && containerSize.width > containerSize.height
+    }
+
+    private var contentLayout: AnyLayout {
+        isSideBySide
+            ? AnyLayout(HStackLayout(alignment: .top, spacing: 16))
+            : AnyLayout(VStackLayout(spacing: 24))
+    }
+
+    /// Single-column regular width caps the content at a readable width;
+    /// side by side and compact use the full width.
+    private var contentMaxWidth: CGFloat {
+        isRegularWidth && !isSideBySide ? 560 : .infinity
+    }
+
+    private func imageWidth(for length: CGFloat) -> CGFloat {
+        if isSideBySide {
+            return length * 0.45 - 16
+        }
+        if isRegularWidth, containerSize.height > 0 {
+            // Keep the 3:4 photo at most ~40% of the screen height so the fields stay visible.
+            return min(length - 32, contentMaxWidth, containerSize.height * 0.4 * 0.75)
+        }
+        return length - 32
+    }
+
+    private var imagePreview: some View {
+        Image(uiImage: image)
+            .resizable()
+            .scaledToFit()
+            .containerRelativeFrame(.horizontal) { length, _ in
+                imageWidth(for: length)
+            }
+            .aspectRatio(3.0 / 4.0, contentMode: .fit)
+            .cornerRadius(8)
+    }
+
+    private var formContent: some View {
+        VStack(spacing: 24) {
+            // Editable fields
+            VStack(spacing: 16) {
+                entryCard(
+                    title: String(localized: "Systolic (SYS)", bundle: .main),
+                    value: $viewModel.systolic,
+                    unit: String(localized: "mmHg", bundle: .main),
+                    field: .systolic,
+                    helperText: viewModel.showSystolicWarning
+                        ? String(localized: "Value outside normal range (90–180)", bundle: .main)
+                        : nil
+                )
+                .id(ReviewViewModel.EntryField.systolic)
+
+                entryCard(
+                    title: String(localized: "Diastolic (DIA)", bundle: .main),
+                    value: $viewModel.diastolic,
+                    unit: String(localized: "mmHg", bundle: .main),
+                    field: .diastolic,
+                    helperText: viewModel.showDiastolicWarning
+                        ? String(localized: "Value outside normal range (50–120)", bundle: .main)
+                        : nil
+                )
+                .id(ReviewViewModel.EntryField.diastolic)
+
+                entryCard(
+                    title: String(localized: "Pulse (PUL)", bundle: .main),
+                    value: $viewModel.pulse,
+                    unit: String(localized: "bpm", bundle: .main),
+                    field: .pulse,
+                    accessoryText: String(localized: "Optional", bundle: .main)
+                )
+                .id(ReviewViewModel.EntryField.pulse)
+            }
+            .padding(.horizontal)
+
+            // Date/time display
+            HStack {
+                Image(systemName: "calendar")
+                    .foregroundColor(.gray)
+                Text(viewModel.formattedDate)
+                    .foregroundColor(.gray)
+                Spacer()
+            }
+            .padding(.horizontal)
+            .font(.callout)
+
+            Spacer()
+
+            // Save button
+            VStack(spacing: 12) {
+                Button(action: save) {
+                    HStack {
+                        Spacer()
+                        Text(shareAfterSavingReading ? "Save and Share" : "Save to Health", bundle: .main)
+                            .fontWeight(.semibold)
+                        Spacer()
+                    }
+                    .foregroundColor(.white)
+                    .padding(16)
+                    .background(viewModel.isValid && !viewModel.isSaving ? Color.blue : Color.gray)
+                    .cornerRadius(8)
+                }
+                .disabled(!viewModel.isValid || viewModel.isSaving)
+            }
+            .padding(.horizontal)
         }
     }
 

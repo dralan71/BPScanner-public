@@ -104,6 +104,7 @@ struct ReadingDetailView: View {
                         .disabled(viewModel.isSaving || isDeleting)
                     }
                     .padding()
+                    .readableContentWidth()
                     .contentShape(Rectangle())
                     .onTapGesture {
                         focusedField = nil
