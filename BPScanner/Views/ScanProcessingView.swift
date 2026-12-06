@@ -75,6 +75,7 @@ struct ScanProcessingView: View {
                 Spacer()
             }
             .padding()
+            .readableContentWidth()
         }
         .onAppear {
             Task {

@@ -1,6 +1,7 @@
 // MARK: Camera/CameraView.swift
 
 import AVFoundation
+import os
 import Photos
 import SwiftUI
 
@@ -50,8 +51,11 @@ class CameraViewController: UIViewController {
     private weak var zoomLabel: UILabel?
     private var pendingCapturedImage: UIImage?
     private var pendingCaptureTime: Date?
+    private let pendingCropRect = OSAllocatedUnfairLock<CGRect?>(initialState: nil)
     private var isCaptureInProgress = false
     private var videoDevice: AVCaptureDevice?
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var previewRotationObservation: NSKeyValueObservation?
     private var currentZoomFactor: CGFloat = Layout.defaultZoomFactor
     private var minimumZoomFactor: CGFloat = Layout.defaultZoomFactor
     private var maximumZoomFactor: CGFloat = Layout.defaultZoomFactor
@@ -144,46 +148,78 @@ class CameraViewController: UIViewController {
 
     private func configureCameraSession() {
         sessionQueue.async {
-            self.captureSession.beginConfiguration()
-            self.captureSession.sessionPreset = .photo
-            defer { self.captureSession.commitConfiguration() }
+            guard let device = self.configureSession() else { return }
 
-            guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
-                DispatchQueue.main.async {
-                    self.showError(message: String(localized: "Camera not available", bundle: .main))
-                }
-                return
+            DispatchQueue.main.async {
+                self.updateZoomUI()
+                self.setupRotationCoordinator(for: device)
+            }
+        }
+    }
+
+    private func configureSession() -> AVCaptureDevice? {
+        captureSession.beginConfiguration()
+        captureSession.sessionPreset = .photo
+        defer { captureSession.commitConfiguration() }
+
+        guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
+            DispatchQueue.main.async {
+                self.showError(message: String(localized: "Camera not available", bundle: .main))
+            }
+            return nil
+        }
+
+        videoDevice = device
+
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            if captureSession.canAddInput(input) {
+                captureSession.addInput(input)
+            }
+            if captureSession.canAddOutput(photoOutput) {
+                captureSession.addOutput(photoOutput)
+                photoOutput.maxPhotoQualityPrioritization = .speed
             }
 
-            self.videoDevice = device
+            let maxAvailableZoom = min(device.activeFormat.videoMaxZoomFactor, Layout.maximumPreferredZoomFactor)
+            minimumZoomFactor = Layout.defaultZoomFactor
+            maximumZoomFactor = max(minimumZoomFactor, maxAvailableZoom)
 
-            do {
-                let input = try AVCaptureDeviceInput(device: device)
-                if self.captureSession.canAddInput(input) {
-                    self.captureSession.addInput(input)
-                }
-                if self.captureSession.canAddOutput(self.photoOutput) {
-                    self.captureSession.addOutput(self.photoOutput)
-                    self.photoOutput.maxPhotoQualityPrioritization = .speed
-                }
+            try device.lockForConfiguration()
+            device.videoZoomFactor = currentZoomFactor
+            device.unlockForConfiguration()
+            return device
+        } catch {
+            DispatchQueue.main.async {
+                self.showError(message: error.localizedDescription)
+            }
+            return nil
+        }
+    }
 
-                let maxAvailableZoom = min(device.activeFormat.videoMaxZoomFactor, Layout.maximumPreferredZoomFactor)
-                self.minimumZoomFactor = Layout.defaultZoomFactor
-                self.maximumZoomFactor = max(self.minimumZoomFactor, maxAvailableZoom)
-
-                try device.lockForConfiguration()
-                device.videoZoomFactor = self.currentZoomFactor
-                device.unlockForConfiguration()
-
+    private func setupRotationCoordinator(for device: AVCaptureDevice) {
+        guard let previewLayer else { return }
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+        rotationCoordinator = coordinator
+        applyRotationAngle(coordinator.videoRotationAngleForHorizonLevelPreview, to: previewLayer.connection)
+        previewRotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelPreview,
+            options: [.new]
+        ) { [weak self] coordinator, _ in
+            let angle = coordinator.videoRotationAngleForHorizonLevelPreview
+            if Thread.isMainThread {
+                self?.applyRotationAngle(angle, to: self?.previewLayer?.connection)
+            } else {
                 DispatchQueue.main.async {
-                    self.updateZoomUI()
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.showError(message: error.localizedDescription)
+                    self?.applyRotationAngle(angle, to: self?.previewLayer?.connection)
                 }
             }
         }
+    }
+
+    private nonisolated func applyRotationAngle(_ angle: CGFloat, to connection: AVCaptureConnection?) {
+        guard let connection, connection.isVideoRotationAngleSupported(angle) else { return }
+        connection.videoRotationAngle = angle
     }
 
     private func setupUI() {
@@ -279,7 +315,15 @@ class CameraViewController: UIViewController {
         let settings = AVCapturePhotoSettings()
         settings.flashMode = .off
         settings.photoQualityPrioritization = .speed
-        photoOutput.capturePhoto(with: settings, delegate: self)
+        let cropRect = previewCropRect()
+        pendingCropRect.withLock { $0 = cropRect }
+        let captureAngle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture
+        sessionQueue.async {
+            if let captureAngle {
+                self.applyRotationAngle(captureAngle, to: self.photoOutput.connection(with: .video))
+            }
+            self.photoOutput.capturePhoto(with: settings, delegate: self)
+        }
     }
 
     @objc private func decreaseZoom() {
@@ -365,14 +409,16 @@ class CameraViewController: UIViewController {
         zoomInButton?.alpha = zoomInButton?.isEnabled == true ? 1 : 0.45
     }
 
-    private func croppedCaptureImage(_ image: UIImage) -> UIImage {
-        guard let previewLayer,
-              let normalizedImage = image.normalizedOrientationImage(),
-              let cgImage = normalizedImage.cgImage else {
-            return image
+    private func previewCropRect() -> CGRect? {
+        guard let previewLayer, !previewLayer.bounds.isEmpty else { return nil }
+        return previewLayer.metadataOutputRectConverted(fromLayerRect: previewLayer.bounds)
+    }
+
+    private nonisolated func croppedCaptureImage(_ image: UIImage, normalizedRect: CGRect?) -> UIImage {
+        guard let normalizedRect, let cgImage = image.cgImage else {
+            return image.normalizedOrientationImage() ?? image
         }
 
-        let normalizedRect = previewLayer.metadataOutputRectConverted(fromLayerRect: previewLayer.bounds)
         let cropRect = CGRect(
             x: normalizedRect.minX * CGFloat(cgImage.width),
             y: normalizedRect.minY * CGFloat(cgImage.height),
@@ -383,33 +429,45 @@ class CameraViewController: UIViewController {
         guard cropRect.width > 0,
               cropRect.height > 0,
               let croppedImage = cgImage.cropping(to: cropRect) else {
-            return normalizedImage
+            return image.normalizedOrientationImage() ?? image
         }
 
-        return UIImage(cgImage: croppedImage, scale: normalizedImage.scale, orientation: .up)
+        let orientedImage = UIImage(cgImage: croppedImage, scale: image.scale, orientation: image.imageOrientation)
+        return orientedImage.normalizedOrientationImage() ?? orientedImage
     }
 }
 
 extension CameraViewController: AVCapturePhotoCaptureDelegate {
-    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+    nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         guard error == nil else {
-            resetCaptureState()
-            showError(message: String(localized: "Failed to capture photo", bundle: .main))
+            failCapture(message: String(localized: "Failed to capture photo", bundle: .main))
             return
         }
 
         guard let data = photo.fileDataRepresentation(),
               let image = UIImage(data: data) else {
-            resetCaptureState()
-            showError(message: String(localized: "Failed to process photo", bundle: .main))
+            failCapture(message: String(localized: "Failed to process photo", bundle: .main))
             return
         }
 
-        pendingCapturedImage = croppedCaptureImage(image)
+        let cropped = croppedCaptureImage(image, normalizedRect: pendingCropRect.withLock { $0 })
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                self.pendingCapturedImage = cropped
+            }
+        }
     }
 
-    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        guard error == nil else {
+    nonisolated func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                self.finishCapture(failed: error != nil)
+            }
+        }
+    }
+
+    private func finishCapture(failed: Bool) {
+        guard !failed else {
             resetCaptureState()
             showError(message: String(localized: "Failed to capture photo", bundle: .main))
             return
@@ -430,9 +488,19 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
         onCapture(image, captureTime)
     }
 
+    private nonisolated func failCapture(message: String) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                self.resetCaptureState()
+                self.showError(message: message)
+            }
+        }
+    }
+
     private func resetCaptureState() {
         pendingCapturedImage = nil
         pendingCaptureTime = nil
+        pendingCropRect.withLock { $0 = nil }
         isCaptureInProgress = false
         shutterButton?.isEnabled = true
         shutterButton?.alpha = 1
@@ -440,7 +508,7 @@ extension CameraViewController: AVCapturePhotoCaptureDelegate {
 }
 
 private extension UIImage {
-    func normalizedOrientationImage() -> UIImage? {
+    nonisolated func normalizedOrientationImage() -> UIImage? {
         guard imageOrientation != .up else {
             return self
         }

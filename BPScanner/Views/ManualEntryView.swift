@@ -76,6 +76,7 @@ struct ManualEntryView: View {
                     .foregroundColor(viewModel.isValid && !viewModel.isSaving ? .blue : .gray)
                 }
             }
+            .readableContentWidth()
             .scrollDismissesKeyboard(.interactively)
             .background {
                 Color.clear
